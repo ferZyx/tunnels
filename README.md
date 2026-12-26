@@ -32,7 +32,7 @@ SwiftUI не возвращает память после закрытия ок�
 
 ## Установка
 
-Нужны macOS 15 или новее и Xcode 26 или новее.
+Нужны macOS 15 или новее и Xcode с поддержкой Swift 6.2 или новее (проверено на Xcode 27.3).
 
 ```bash
 git clone https://github.com/ferZyx/tunnels.git && cd tunnels && ./scripts/build.sh --install
