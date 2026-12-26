@@ -1,0 +1,14 @@
+.DS_Store
+.build/
+.swiftpm/
+build/
+temp/
+.env
+.env.*
+/.mcp.json
+/.codex/config.toml
+.claude/settings.local.json
+# Личные настройки приложения не должны попасть в репозиторий
+config.json
+runtime.json
+*.tunnels.json
