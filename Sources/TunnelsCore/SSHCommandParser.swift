@@ -14,13 +14,23 @@ public enum SSHCommandParser {
     /// Разбирает строку из терминала; `nil`, если это не команда ssh с адресом сервера.
     public static func parse(command: String) -> Result? {
         var words = shellWords(command)
-        guard let first = words.first, (first as NSString).lastPathComponent == "ssh" else { return nil }
+        // Из инструкции копируют команду вместе с приглашением, `sudo` и переменными окружения.
+        while let first = words.first, first == "$" || first == "%" || first == "#" || first == "sudo" || isAssignment(first) {
+            words.removeFirst()
+        }
+        // Программа должна стоять первой: `echo ssh host` — не команда ssh.
+        guard let program = words.first.map({ ($0 as NSString).lastPathComponent }), ["ssh", "autossh"].contains(program) else { return nil }
         words.removeFirst()
-        return parse(arguments: words)
+        return parseArguments(words, program: program)
     }
 
     /// Разбирает аргументы без имени программы.
     public static func parse(arguments: [String]) -> Result? {
+        parseArguments(arguments, program: "ssh")
+    }
+
+    /// Разбирает аргументы; у `autossh` ключ `-M` принимает значение, у `ssh` — нет.
+    private static func parseArguments(_ arguments: [String], program: String) -> Result? {
         var result = Result()
         var destination: String?
         var index = 0
@@ -38,7 +48,9 @@ public enum SSHCommandParser {
             var flags = argument.dropFirst()
             while let flag = flags.first {
                 flags = flags.dropFirst()
-                guard optionsWithValue.contains(flag) else { continue }
+                // autossh мониторит соединение через `-M порт`.
+                let takesValue = optionsWithValue.contains(flag) || (program == "autossh" && flag == "M")
+                guard takesValue else { continue }
                 var value = String(flags)
                 if value.isEmpty, index < arguments.count {
                     value = arguments[index]
@@ -79,17 +91,29 @@ public enum SSHCommandParser {
         }
     }
 
+    /// Слово вида `ИМЯ=значение` — переменная окружения перед командой.
+    private static func isAssignment(_ word: String) -> Bool {
+        guard let equal = word.firstIndex(of: "="), equal > word.startIndex else { return false }
+        let name = word[..<equal]
+        guard name.first! != "-" else { return false }
+        return name.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
+    }
+
     /// Применяет настройку вида `-o Port=2222`.
     private static func applyOption(_ option: String, to result: inout Result) {
-        let parts = option.split(maxSplits: 1) { $0 == "=" || $0 == " " }.map(String.init)
-        guard parts.count == 2 else { return }
-        // В настройках назначение отделено пробелом, в ключах — двоеточием.
-        let forward = parts[1].trimmingCharacters(in: .whitespaces).replacing(" ", with: ":")
-        switch parts[0].lowercased() {
-        case "port": result.server.port = Int(parts[1])
-        case "user": result.server.user = parts[1]
-        case "identityfile": result.server.keyPath = parts[1]
-        case "proxyjump": result.server.jumpHost = parts[1]
+        // Название может быть отделено от значения «=» или пробелом, вокруг — любые пробелы.
+        guard let separator = option.firstIndex(where: { $0 == "=" || $0.isWhitespace }) else { return }
+        let name = String(option[..<separator]).trimmingCharacters(in: .whitespaces)
+        // После пробела значение может начинаться с «=»: `Port = 2222`.
+        let value = String(String(option[option.index(after: separator)...]).drop(while: { $0 == "=" || $0.isWhitespace }))
+        guard !name.isEmpty, !value.isEmpty else { return }
+        // В настройках назначение отделено пробелом, в ключах — двоеточием; пробелов может быть несколько.
+        let forward = collapseSpaces(value)
+        switch name.lowercased() {
+        case "port": result.server.port = Int(value)
+        case "user": result.server.user = value
+        case "identityfile": result.server.keyPath = value
+        case "proxyjump": result.server.jumpHost = value
         case "localforward": apply(flag: "L", value: forward, to: &result)
         case "remoteforward": apply(flag: "R", value: forward, to: &result)
         case "dynamicforward": apply(flag: "D", value: forward, to: &result)
@@ -102,7 +126,9 @@ public enum SSHCommandParser {
         guard let parts = splitAddress(text) else { return nil }
         if kind == .dynamic {
             guard parts.count == 1 || parts.count == 2, let port = Int(parts[parts.count - 1]) else { return nil }
-            return Forward(kind: kind, listenAddress: parts.count == 2 ? parts[0] : "127.0.0.1", listenPort: port)
+            // Пустое слово перед «:» — слушать на всех адресах, как и в `-L :порт:адрес:порт`.
+            let address = parts.count == 2 ? (parts[0].isEmpty ? "*" : parts[0]) : "127.0.0.1"
+            return Forward(kind: kind, listenAddress: address, listenPort: port)
         }
         guard parts.count == 3 || parts.count == 4,
             let listenPort = Int(parts[parts.count - 3]), let targetPort = Int(parts[parts.count - 1])
@@ -111,6 +137,22 @@ public enum SSHCommandParser {
         return Forward(
             kind: kind, listenAddress: address, listenPort: listenPort,
             targetHost: parts[parts.count - 2], targetPort: targetPort)
+    }
+
+    /// Меняет каждую группу пробелов на одно двоеточие: `8080   db:80` → `8080:db:80`.
+    private static func collapseSpaces(_ text: String) -> String {
+        var result = ""
+        var inSpaces = false
+        for character in text {
+            if character.isWhitespace {
+                inSpaces = true
+            } else {
+                if inSpaces, !result.isEmpty { result.append(":") }
+                inSpaces = false
+                result.append(character)
+            }
+        }
+        return result
     }
 
     /// Делит адрес по двоеточиям, не трогая IPv6 в квадратных скобках.

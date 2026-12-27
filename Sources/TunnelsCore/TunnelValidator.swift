@@ -48,16 +48,65 @@ public enum TunnelValidator {
     }
 
     /// Порты, которые внутри одного туннеля заняты дважды. Порты на сервере и на Mac считаются отдельно.
+    ///
+    /// Адреса сравниваются не как строки: `localhost` и `127.0.0.1` занимают один и тот же порт,
+    /// поэтому сравнение идёт через пересечение адресов, а не через равенство текста.
     static func duplicatePorts(in forwards: [Forward]) -> [Int] {
-        var seen: Set<String> = []
+        // Почему список, а не Set: порядок замечаний должен соответствовать первому обнаруженному повтору.
+        // Храним по ключу «сторона:порт» все уже встреченные адреса: пересечение не обязательно
+        // с последним адресом (например, `localhost` и `::1` конфликтуют, а `127.0.0.1` и `::1` — нет).
+        var seen: [String: [String]] = [:]
         var duplicates: [Int] = []
         for forward in forwards where isPort(forward.listenPort) {
             let side = forward.kind == .remote ? "server" : "mac"
-            if !seen.insert("\(side):\(forward.listenAddress):\(forward.listenPort)").inserted {
+            let key = "\(side):\(forward.listenPort)"
+            let address = normalizedAddress(forward.listenAddress)
+            if (seen[key] ?? []).contains(where: { addressesConflict($0, address) }),
+               !duplicates.contains(forward.listenPort) {
                 duplicates.append(forward.listenPort)
             }
+            seen[key, default: []].append(address)
         }
         return duplicates
+    }
+
+    /// Приводит адрес к сравниваемому виду: нижний регистр и IPv6 без скобок.
+    ///
+    /// `[::1]` в конфиге и `::1` — один и тот же адрес; регистр `LocalHost` не меняет смысл.
+    static func normalizedAddress(_ address: String) -> String {
+        let lower = address.lowercased()
+        if lower.hasPrefix("["), lower.hasSuffix("]") { return String(lower.dropFirst().dropLast()) }
+        return lower
+    }
+
+    /// Пересекаются ли два нормализованных адреса: займут ли они один порт.
+    static func addressesConflict(_ a: String, _ b: String) -> Bool {
+        // `*` слушает все интерфейсы и пересекается с любым адресом.
+        if a == "*" || b == "*" { return true }
+        if a == b { return true }
+        // `0.0.0.0` пересекается с любым IPv4 и с `localhost` (его IPv4-часть).
+        if a == "0.0.0.0" || b == "0.0.0.0" {
+            let other = a == "0.0.0.0" ? b : a
+            return isIPv4Literal(other) || other == "localhost"
+        }
+        // `::` пересекается с любым IPv6 и с `localhost` (его IPv6-частью).
+        if a == "::" || b == "::" {
+            let other = a == "::" ? b : a
+            return other.contains(":") || other == "localhost"
+        }
+        // `localhost` занимает и `127.0.0.1`, и `::1`; сами лупбэки друг другу не мешают.
+        if a == "localhost" || b == "localhost" {
+            let other = a == "localhost" ? b : a
+            return other == "127.0.0.1" || other == "::1"
+        }
+        return false
+    }
+
+    /// Похожа ли строка на адрес IPv4: только цифры и точки.
+    ///
+    /// Точной проверки не нужно: здесь важно лишь отличить IPv4 от имени и от IPv6.
+    static func isIPv4Literal(_ address: String) -> Bool {
+        !address.isEmpty && address.contains(".") && address.allSatisfy { $0 == "." || $0.isNumber }
     }
 
     /// Допустим ли номер порта.
